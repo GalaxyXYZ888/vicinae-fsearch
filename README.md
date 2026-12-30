@@ -93,6 +93,12 @@ sudo sysctl --system
 
 Restart FSearch afterwards.
 
+## Network and cloud drives
+
+A mounted drive, such as Google Drive through `rclone mount`, can't report changes made elsewhere. Add it in FSearch as a folder of its own with a rescan time, and exclude its path so that scanning `/` or your home folder skips it. I rescan mine every hour.
+
+If the drive isn't connected yet when FSearch starts, you still see the files from last time. FSearch scans it once it's there. For this to work the folder has to be missing while the drive is disconnected, not empty.
+
 ## Updates
 
 Your package manager doesn't update this copy of FSearch. If a system update replaces a library it needs, `start.sh` notices and builds it again the next time it runs.
@@ -119,7 +125,9 @@ busctl --user --json=short -- call io.github.cboxdoerfer.FSearch \
 
 You pass the search text, the number of results you want (up to 1000) and `all`, `files` or `folders`. You get back the total number of matches and a list with the path, whether it's a folder, the size in bytes and the time it was last changed. A new search cancels the one before it, so two programs searching at the same moment can interrupt each other.
 
-The patch also turns off fanotify, FSearch's other way of watching folders, because I've only tested this with inotify. The help pages aren't built.
+The patch also saves the index while FSearch runs in the background, and scans folders one at a time at startup so that an offline drive keeps its results.
+
+It turns off fanotify, FSearch's other way of watching folders, because I've only tested this with inotify. The help pages aren't built.
 
 ## Related work in FSearch
 

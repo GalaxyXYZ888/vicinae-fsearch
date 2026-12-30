@@ -1,4 +1,3 @@
-diff --git a/meson.build b/meson.build
 --- a/meson.build
 +++ b/meson.build
 @@ -48,7 +48,7 @@
@@ -19,7 +18,6 @@ diff --git a/meson.build b/meson.build
  subdir('src')
  subdir('po')
  
-diff --git a/src/fsearch.c b/src/fsearch.c
 --- a/src/fsearch.c
 +++ b/src/fsearch.c
 @@ -29,6 +29,7 @@
@@ -30,15 +28,35 @@ diff --git a/src/fsearch.c b/src/fsearch.c
  #include "fsearch_window.h"
  
  #ifdef HAVE_CONFIG_H
-@@ -56,6 +57,7 @@
+@@ -40,6 +41,7 @@
+ #include <gio/gmenumodel.h>
+ #include <glib-object.h>
+ #include <glib.h>
++#include <glib-unix.h>
+ #include <glib/gi18n.h>
+ #include <gtk/gtk.h>
+ #include <gtk/gtkcssprovider.h>
+@@ -48,6 +50,9 @@
+ #include <stdint.h>
+ #include <stdlib.h>
+ 
++#define SAVE_INTERVAL (6 * G_TIME_SPAN_HOUR)
++#define SAVE_NUM_CHANGES 10000
++
+ struct _FsearchApplication {
+     GtkApplication parent;
+     FsearchDatabase *db;
+@@ -56,6 +61,9 @@
      char *option_search_term;
      bool new_window;
      bool minimized;
 +    bool in_background;
++    gint64 last_save_time;
++    gint64 last_save_entries;
  
      guint file_manager_watch_id;
      bool has_file_manager_on_bus;
-@@ -307,6 +309,8 @@
+@@ -307,6 +315,8 @@
          }
      }
  
@@ -47,16 +65,57 @@ diff --git a/src/fsearch.c b/src/fsearch.c
      if (self->file_manager_watch_id) {
          g_bus_unwatch_name(self->file_manager_watch_id);
          self->file_manager_watch_id = 0;
-@@ -466,6 +470,8 @@
+@@ -412,6 +422,33 @@
+ }
+ 
+ static void
++on_database_scan_finished(FsearchDatabase *db, FsearchDatabaseInfo *info, gpointer user_data) {
++    FsearchApplication *self = (FsearchApplication *)user_data;
++    on_database_update_finished(db, info, user_data);
++
++    // Without a window nobody quits FSearch properly, so the index would never reach the disk.
++    // Save it after the first scan, when a lot has changed, and otherwise a few times a day.
++    if (!self->in_background) {
++        return;
++    }
++    const gint64 now = g_get_monotonic_time();
++    const gint64 num_entries = (gint64)self->num_files + self->num_folders;
++    if (self->last_save_time == 0 || now - self->last_save_time > SAVE_INTERVAL
++        || ABS(num_entries - self->last_save_entries) > SAVE_NUM_CHANGES) {
++        self->last_save_time = now;
++        self->last_save_entries = num_entries;
++        g_autoptr(FsearchDatabaseWork) work = fsearch_database_work_new_save();
++        fsearch_database_queue_work(self->db, work);
++    }
++}
++
++static gboolean
++on_terminate_signal(gpointer user_data) {
++    g_application_quit(G_APPLICATION(user_data)); // saves the index and the settings
++    return G_SOURCE_REMOVE;
++}
++
++static void
+ on_database_load_finished(FsearchDatabase *db, FsearchDatabaseInfo *info, gpointer user_data) {
+     FsearchApplication *self = (FsearchApplication *)user_data;
+     g_assert(FSEARCH_IS_APPLICATION(self));
+@@ -461,11 +498,14 @@
+     g_signal_connect_object(self->db, "load-started", G_CALLBACK(on_database_load_started), self, G_CONNECT_AFTER);
+     g_signal_connect_object(self->db, "load-finished", G_CALLBACK(on_database_load_finished), self, G_CONNECT_AFTER);
+     g_signal_connect_object(self->db, "scan-started", G_CALLBACK(on_database_scan_started), self, G_CONNECT_AFTER);
+-    g_signal_connect_object(self->db, "scan-finished", G_CALLBACK(on_database_update_finished), self, G_CONNECT_AFTER);
++    g_signal_connect_object(self->db, "scan-finished", G_CALLBACK(on_database_scan_finished), self, G_CONNECT_AFTER);
+ 
      g_autoptr(FsearchDatabaseWork) work_load = fsearch_database_work_new_load();
      fsearch_database_queue_work(self->db, work_load);
  
 +    fsearch_search_service_start(self);
++    g_unix_signal_add(SIGTERM, on_terminate_signal, app);
 +
      self->file_manager_watch_id = g_bus_watch_name(G_BUS_TYPE_SESSION,
                                                     "org.freedesktop.FileManager1",
                                                     G_BUS_NAME_WATCHER_FLAGS_NONE,
-@@ -647,6 +653,15 @@
+@@ -647,6 +687,15 @@
          self->minimized = true;
      }
  
@@ -72,7 +131,7 @@ diff --git a/src/fsearch.c b/src/fsearch.c
      if (g_variant_dict_contains(dict, "preferences")) {
          g_action_group_activate_action(G_ACTION_GROUP(self), "preferences", g_variant_new_uint32(0));
          return 0;
-@@ -806,6 +821,7 @@
+@@ -806,6 +855,7 @@
      static const GOptionEntry main_entries[] = {
          {"new-window", 0, 0, G_OPTION_ARG_NONE, NULL, N_("Open a new application window")},
          {"minimized", 0, 0, G_OPTION_ARG_NONE, NULL, N_("Minimize the application window")},
@@ -80,7 +139,6 @@ diff --git a/src/fsearch.c b/src/fsearch.c
          {"preferences", 0, 0, G_OPTION_ARG_NONE, NULL, N_("Show the application preferences")},
          {"search", 's', 0, G_OPTION_ARG_STRING, NULL, N_("Set the search pattern"), "PATTERN"},
          {"update-database", 'u', 0, G_OPTION_ARG_NONE, NULL, N_("Update the database and exit")},
-diff --git a/src/fsearch_database.c b/src/fsearch_database.c
 --- a/src/fsearch_database.c
 +++ b/src/fsearch_database.c
 @@ -1524,4 +1524,47 @@
@@ -133,7 +191,6 @@ diff --git a/src/fsearch_database.c b/src/fsearch_database.c
 +}
 +
 +// endregion
-diff --git a/src/fsearch_database.h b/src/fsearch_database.h
 --- a/src/fsearch_database.h
 +++ b/src/fsearch_database.h
 @@ -4,6 +4,7 @@
@@ -165,7 +222,6 @@ diff --git a/src/fsearch_database.h b/src/fsearch_database.h
  FsearchDatabase *
  fsearch_database_new(GFile *file,
                       FsearchDatabaseIncludeManager *include_manager,
-diff --git a/src/fsearch_database_index_store.c b/src/fsearch_database_index_store.c
 --- a/src/fsearch_database_index_store.c
 +++ b/src/fsearch_database_index_store.c
 @@ -1251,6 +1251,13 @@
@@ -182,7 +238,6 @@ diff --git a/src/fsearch_database_index_store.c b/src/fsearch_database_index_sto
  FsearchDatabaseEntryInfo *
  fsearch_database_index_store_get_entry_info(FsearchDatabaseIndexStore *store,
                                              uint32_t idx,
-diff --git a/src/fsearch_database_index_store.h b/src/fsearch_database_index_store.h
 --- a/src/fsearch_database_index_store.h
 +++ b/src/fsearch_database_index_store.h
 @@ -113,6 +113,9 @@
@@ -195,7 +250,19 @@ diff --git a/src/fsearch_database_index_store.h b/src/fsearch_database_index_sto
  FsearchDatabaseEntryInfo *
  fsearch_database_index_store_get_entry_info(FsearchDatabaseIndexStore *store,
                                              uint32_t idx,
-diff --git a/src/fsearch_database_search_view.c b/src/fsearch_database_search_view.c
+--- a/src/fsearch_database_rescan_manager.c
++++ b/src/fsearch_database_rescan_manager.c
+@@ -90,7 +90,9 @@
+ request_scans(FsearchDatabaseRescanManager *self, GPtrArray *due_includes) {
+     if (due_includes && due_includes->len > 0) {
+         const guint num_active_includes = get_num_active_includes(self);
+-        if (due_includes->len == num_active_includes) {
++        // With several folders, scan them one by one: a full scan throws away the results of a
++        // folder that is offline (e.g. a network drive that isn't mounted yet).
++        if (num_active_includes == 1 && due_includes->len == num_active_includes) {
+             g_debug("[rescan_manager] all active indices need to be scanned. Perform a full scan.");
+             fsearch_database_rescan_manager_request_full_scan(self);
+         }
 --- a/src/fsearch_database_search_view.c
 +++ b/src/fsearch_database_search_view.c
 @@ -93,6 +93,16 @@
@@ -215,7 +282,6 @@ diff --git a/src/fsearch_database_search_view.c b/src/fsearch_database_search_vi
  FsearchDatabaseEntry *
  fsearch_database_search_view_get_entry_for_idx(FsearchDatabaseSearchView *view, uint32_t idx) {
      if (!view->folder_chunks) {
-diff --git a/src/fsearch_database_search_view.h b/src/fsearch_database_search_view.h
 --- a/src/fsearch_database_search_view.h
 +++ b/src/fsearch_database_search_view.h
 @@ -71,6 +71,13 @@
@@ -232,10 +298,9 @@ diff --git a/src/fsearch_database_search_view.h b/src/fsearch_database_search_vi
  FsearchDatabaseEntry *
  fsearch_database_search_view_get_entry_for_idx(FsearchDatabaseSearchView *view, uint32_t idx);
  
-diff --git a/src/fsearch_search_service.c b/src/fsearch_search_service.c
 --- a/src/fsearch_search_service.c
 +++ b/src/fsearch_search_service.c
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,408 @@
 +/*
 +   Search service for FSearch: answers queries over D-Bus from the in-memory
 +   database. Local addition, not part of upstream FSearch. License: GPL-2.0-or-later,
@@ -409,6 +474,30 @@ diff --git a/src/fsearch_search_service.c b/src/fsearch_search_service.c
 +    g_array_append_val(candidates, candidate);
 +}
 +
++// A backup or synced copy of a file has the same name, size and date. In the list of recent files
++// it would show up right next to the original, so only the one with the shorter path stays.
++static bool
++is_copy_of_earlier(GArray *candidates) {
++    Candidate *last = &g_array_index(candidates, Candidate, candidates->len - 1);
++    const char *name = strrchr(last->path, '/');
++    for (guint i = candidates->len - 1; i > 0; i--) {
++        Candidate *other = &g_array_index(candidates, Candidate, i - 1);
++        if (other->mtime != last->mtime) {
++            break; // sorted by date
++        }
++        if (db_entry_get_size(other->entry) == db_entry_get_size(last->entry)
++            && g_strcmp0(strrchr(other->path, '/'), name) == 0) {
++            if (strlen(last->path) < strlen(other->path)) {
++                const Candidate shorter = *last;
++                *last = *other;
++                *other = shorter;
++            }
++            return true;
++        }
++    }
++    return false;
++}
++
 +// Runs with the database locked, entries are only valid in here
 +static void
 +collect_results(FsearchDatabaseSearchView *view, guint total, gpointer user_data) {
@@ -429,7 +518,7 @@ diff --git a/src/fsearch_search_service.c b/src/fsearch_search_service.c
 +            FsearchDatabaseEntry *entry = darray_get_item(files, n_files - 1 - i);
 +            add_candidate(candidates, entry, 0, 0);
 +            const Candidate *c = &g_array_index(candidates, Candidate, candidates->len - 1);
-+            if (c->rank > 0 || strstr(c->path, "/.")) {
++            if (c->rank > 0 || strstr(c->path, "/.") || is_copy_of_earlier(candidates)) {
 +                g_array_set_size(candidates, candidates->len - 1);
 +            }
 +        }
@@ -620,7 +709,6 @@ diff --git a/src/fsearch_search_service.c b/src/fsearch_search_service.c
 +    g_clear_object(&connection);
 +    g_clear_pointer(&node_info, g_dbus_node_info_unref);
 +}
-diff --git a/src/fsearch_search_service.h b/src/fsearch_search_service.h
 --- a/src/fsearch_search_service.h
 +++ b/src/fsearch_search_service.h
 @@ -0,0 +1,17 @@
@@ -641,7 +729,6 @@ diff --git a/src/fsearch_search_service.h b/src/fsearch_search_service.h
 +fsearch_search_service_stop(void);
 +
 +G_END_DECLS
-diff --git a/src/meson.build b/src/meson.build
 --- a/src/meson.build
 +++ b/src/meson.build
 @@ -54,6 +54,7 @@

@@ -13,7 +13,12 @@ on_bus() { busctl --user --auto-start=no status io.github.cboxdoerfer.FSearch >/
 start() {
     exec 9>"${XDG_RUNTIME_DIR:-/tmp}/fsearch-start.lock"
     flock -n 9 || return 0
-    on_bus && return 0
+    if on_bus; then
+        # Running, or still saving its index while it quits: then it is gone in a few seconds
+        sleep 2
+        on_bus && return 0
+    fi
+    for _ in {1..60}; do pgrep -x -u "$UID" fsearch >/dev/null || break; sleep 0.5; done
 
     # A system update can replace a library the binary was linked to (usually icu): rebuild once.
     if [[ ! -x $bin ]] || ldd "$bin" 2>/dev/null | grep -q 'not found'; then
@@ -29,7 +34,7 @@ start() {
     return 1
 }
 
-start || exit 1
+if [[ $1 != --window ]] || ! on_bus; then start || exit 1; fi
 exec 9>&-
 if [[ $1 == --window ]]; then
     shift
