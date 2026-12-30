@@ -1,0 +1,42 @@
+{
+  "$schema": "https://raw.githubusercontent.com/vicinaehq/vicinae/refs/heads/main/extra/schemas/extension.json",
+  "name": "fsearch",
+  "title": "File Search",
+  "description": "Search every file and folder with FSearch",
+  "icon": "extension_icon.png",
+  "author": "GalaxyXYZ888",
+  "license": "MIT",
+  "platforms": [
+    "Linux"
+  ],
+  "categories": [
+    "System"
+  ],
+  "commands": [
+    {
+      "name": "search",
+      "title": "FSearch",
+      "description": "Search every file and folder in the FSearch index",
+      "mode": "view",
+      "keywords": [
+        "files",
+        "folders",
+        "fsearch",
+        "everything",
+        "find"
+      ]
+    }
+  ],
+  "scripts": {
+    "build": "vici build",
+    "dev": "vici develop"
+  },
+  "dependencies": {
+    "@vicinae/api": "0.31.3"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "@types/react": "^19",
+    "typescript": "^5.9"
+  }
+}

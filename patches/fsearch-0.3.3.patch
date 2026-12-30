@@ -1,0 +1,654 @@
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -48,7 +48,7 @@
+   name : 'fanotify is supported by the build platform and works without CAP_SYS_ADMIN capabilities',
+ )
+ 
+-if fanotify_support_result.compiled() and fanotify_support_result.returncode() == 0
++if false and fanotify_support_result.compiled() and fanotify_support_result.returncode() == 0
+   have_fanotify = true
+ else
+   have_fanotify = false
+@@ -96,7 +96,7 @@
+ )
+ 
+ subdir('data')
+-subdir('help')
++# subdir('help')  (needs itstool, only help pages)
+ subdir('src')
+ subdir('po')
+ 
+diff --git a/src/fsearch.c b/src/fsearch.c
+--- a/src/fsearch.c
++++ b/src/fsearch.c
+@@ -29,6 +29,7 @@
+ #include "fsearch_file_utils.h"
+ #include "fsearch_preferences_dialog.h"
+ #include "fsearch_preview.h"
++#include "fsearch_search_service.h"
+ #include "fsearch_window.h"
+ 
+ #ifdef HAVE_CONFIG_H
+@@ -56,6 +57,7 @@
+     char *option_search_term;
+     bool new_window;
+     bool minimized;
++    bool in_background;
+ 
+     guint file_manager_watch_id;
+     bool has_file_manager_on_bus;
+@@ -307,6 +309,8 @@
+         }
+     }
+ 
++    fsearch_search_service_stop();
++
+     if (self->file_manager_watch_id) {
+         g_bus_unwatch_name(self->file_manager_watch_id);
+         self->file_manager_watch_id = 0;
+@@ -466,6 +470,8 @@
+     g_autoptr(FsearchDatabaseWork) work_load = fsearch_database_work_new_load();
+     fsearch_database_queue_work(self->db, work_load);
+ 
++    fsearch_search_service_start(self);
++
+     self->file_manager_watch_id = g_bus_watch_name(G_BUS_TYPE_SESSION,
+                                                    "org.freedesktop.FileManager1",
+                                                    G_BUS_NAME_WATCHER_FLAGS_NONE,
+@@ -647,6 +653,15 @@
+         self->minimized = true;
+     }
+ 
++    if (g_variant_dict_contains(dict, "background")) {
++        // Stay alive without a window. Closing windows later doesn't quit either, Ctrl+Q still does.
++        if (!self->in_background) {
++            self->in_background = true;
++            g_application_hold(G_APPLICATION(self));
++        }
++        return 0;
++    }
++
+     if (g_variant_dict_contains(dict, "preferences")) {
+         g_action_group_activate_action(G_ACTION_GROUP(self), "preferences", g_variant_new_uint32(0));
+         return 0;
+@@ -806,6 +821,7 @@
+     static const GOptionEntry main_entries[] = {
+         {"new-window", 0, 0, G_OPTION_ARG_NONE, NULL, N_("Open a new application window")},
+         {"minimized", 0, 0, G_OPTION_ARG_NONE, NULL, N_("Minimize the application window")},
++        {"background", 0, 0, G_OPTION_ARG_NONE, NULL, N_("Keep running without a window")},
+         {"preferences", 0, 0, G_OPTION_ARG_NONE, NULL, N_("Show the application preferences")},
+         {"search", 's', 0, G_OPTION_ARG_STRING, NULL, N_("Set the search pattern"), "PATTERN"},
+         {"update-database", 'u', 0, G_OPTION_ARG_NONE, NULL, N_("Update the database and exit")},
+diff --git a/src/fsearch_database.c b/src/fsearch_database.c
+--- a/src/fsearch_database.c
++++ b/src/fsearch_database.c
+@@ -1524,4 +1524,47 @@
+     fsearch_database_index_store_selection_foreach(self->store, view_id, selection_foreach_cb, &ctx);
+ }
+ 
+-// endregion
+\ No newline at end of file
++// Window ids start at 1 and count up, so this can't clash with a real window
++#define QUERY_VIEW_ID G_MAXUINT32
++
++FsearchResult
++fsearch_database_query_blocking(FsearchDatabase *self,
++                                FsearchQuery *query,
++                                FsearchDatabaseIndexProperty sort_order,
++                                GtkSortType sort_type,
++                                GCancellable *cancellable,
++                                FsearchDatabaseQueryFunc func,
++                                gpointer user_data) {
++    g_return_val_if_fail(FSEARCH_IS_DATABASE(self), FSEARCH_RESULT_FAILED);
++    g_return_val_if_fail(query, FSEARCH_RESULT_FAILED);
++    g_return_val_if_fail(func, FSEARCH_RESULT_FAILED);
++
++    g_autoptr(GMutexLocker) locker = g_mutex_locker_new(&self->mutex);
++    g_assert_nonnull(locker);
++
++    if (g_cancellable_is_cancelled(cancellable)) {
++        return FSEARCH_RESULT_FAILED;
++    }
++    if (!self->store) {
++        return FSEARCH_RESULT_DB_BUSY;
++    }
++
++    g_autoptr(GMutexLocker) store_locker = fsearch_database_index_store_get_locker(self->store);
++    g_assert_nonnull(store_locker);
++
++    FsearchResult res = FSEARCH_RESULT_FAILED;
++    if (fsearch_database_index_store_search(self->store, QUERY_VIEW_ID, query, sort_order, sort_type, cancellable)) {
++        FsearchDatabaseSearchView *view = fsearch_database_index_store_get_search_view(self->store, QUERY_VIEW_ID);
++        g_autoptr(FsearchDatabaseSearchInfo)
++            info = fsearch_database_index_store_get_search_info(self->store, QUERY_VIEW_ID);
++        if (view && info) {
++            func(view, fsearch_database_search_info_get_num_entries(info), user_data);
++            res = FSEARCH_RESULT_SUCCESS;
++        }
++    }
++    // Don't keep the results around: the store would update them on every file change
++    fsearch_database_index_store_remove_search_view(self->store, QUERY_VIEW_ID);
++    return res;
++}
++
++// endregion
+diff --git a/src/fsearch_database.h b/src/fsearch_database.h
+--- a/src/fsearch_database.h
++++ b/src/fsearch_database.h
+@@ -4,6 +4,7 @@
+ 
+ #include "fsearch_database_entry_info.h"
+ #include "fsearch_database_info.h"
++#include "fsearch_database_search_view.h"
+ #include "fsearch_database_search_info.h"
+ #include "fsearch_database_work.h"
+ #include "fsearch_result.h"
+@@ -46,6 +47,20 @@
+                                    FsearchDatabaseEntryInfoFlags flags,
+                                    FsearchDatabaseEntryInfo **info_out);
+ 
++// Called with the database locked, the view is only valid during the call
++typedef void
++(*FsearchDatabaseQueryFunc)(FsearchDatabaseSearchView *view, guint num_results, gpointer user_data);
++
++// Search without a window. Blocks, don't call it from the main thread.
++FsearchResult
++fsearch_database_query_blocking(FsearchDatabase *self,
++                                FsearchQuery *query,
++                                FsearchDatabaseIndexProperty sort_order,
++                                GtkSortType sort_type,
++                                GCancellable *cancellable,
++                                FsearchDatabaseQueryFunc func,
++                                gpointer user_data);
++
+ FsearchDatabase *
+ fsearch_database_new(GFile *file,
+                      FsearchDatabaseIncludeManager *include_manager,
+diff --git a/src/fsearch_database_index_store.c b/src/fsearch_database_index_store.c
+--- a/src/fsearch_database_index_store.c
++++ b/src/fsearch_database_index_store.c
+@@ -1251,6 +1251,13 @@
+     return g_hash_table_lookup(store->search_results, GUINT_TO_POINTER(view_id));
+ }
+ 
++void
++fsearch_database_index_store_remove_search_view(FsearchDatabaseIndexStore *store, uint32_t view_id) {
++    g_return_if_fail(store);
++    g_return_if_fail(store->search_results);
++    g_hash_table_remove(store->search_results, GUINT_TO_POINTER(view_id));
++}
++
+ FsearchDatabaseEntryInfo *
+ fsearch_database_index_store_get_entry_info(FsearchDatabaseIndexStore *store,
+                                             uint32_t idx,
+diff --git a/src/fsearch_database_index_store.h b/src/fsearch_database_index_store.h
+--- a/src/fsearch_database_index_store.h
++++ b/src/fsearch_database_index_store.h
+@@ -113,6 +113,9 @@
+ FsearchDatabaseSearchView *
+ fsearch_database_index_store_get_search_view(FsearchDatabaseIndexStore *store, uint32_t view_id);
+ 
++void
++fsearch_database_index_store_remove_search_view(FsearchDatabaseIndexStore *store, uint32_t view_id);
++
+ FsearchDatabaseEntryInfo *
+ fsearch_database_index_store_get_entry_info(FsearchDatabaseIndexStore *store,
+                                             uint32_t idx,
+diff --git a/src/fsearch_database_search_view.c b/src/fsearch_database_search_view.c
+--- a/src/fsearch_database_search_view.c
++++ b/src/fsearch_database_search_view.c
+@@ -93,6 +93,16 @@
+     return idx;
+ }
+ 
++DynamicArray *
++fsearch_database_search_view_get_folders(FsearchDatabaseSearchView *view) {
++    return view->folder_chunks ? fsearch_database_chunked_array_get_joined(view->folder_chunks) : NULL;
++}
++
++DynamicArray *
++fsearch_database_search_view_get_files(FsearchDatabaseSearchView *view) {
++    return view->file_chunks ? fsearch_database_chunked_array_get_joined(view->file_chunks) : NULL;
++}
++
+ FsearchDatabaseEntry *
+ fsearch_database_search_view_get_entry_for_idx(FsearchDatabaseSearchView *view, uint32_t idx) {
+     if (!view->folder_chunks) {
+diff --git a/src/fsearch_database_search_view.h b/src/fsearch_database_search_view.h
+--- a/src/fsearch_database_search_view.h
++++ b/src/fsearch_database_search_view.h
+@@ -71,6 +71,13 @@
+ FsearchDatabaseSearchInfo *
+ fsearch_database_search_view_get_info(FsearchDatabaseSearchView *view);
+ 
++// All results in one array each, much faster to walk through than asking for one index at a time
++DynamicArray *
++fsearch_database_search_view_get_folders(FsearchDatabaseSearchView *view);
++
++DynamicArray *
++fsearch_database_search_view_get_files(FsearchDatabaseSearchView *view);
++
+ FsearchDatabaseEntry *
+ fsearch_database_search_view_get_entry_for_idx(FsearchDatabaseSearchView *view, uint32_t idx);
+ 
+diff --git a/src/fsearch_search_service.c b/src/fsearch_search_service.c
+--- a/src/fsearch_search_service.c
++++ b/src/fsearch_search_service.c
+@@ -0,0 +1,384 @@
++/*
++   Search service for FSearch: answers queries over D-Bus from the in-memory
++   database. Local addition, not part of upstream FSearch. License: GPL-2.0-or-later,
++   same as FSearch.
++
++   Searches run on a thread of their own and go through
++   fsearch_database_query_blocking(), which takes the same locks as the
++   database worker, so they can't race with rescans or live updates.
++*/
++
++#define G_LOG_DOMAIN "fsearch-search-service"
++
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++#include "fsearch_search_service.h"
++
++#include <string.h>
++
++#include "fsearch_array.h"
++#include "fsearch_database_entry.h"
++#include "fsearch_query.h"
++
++#define SERVICE_PATH "/io/github/cboxdoerfer/FSearch/Search"
++#define SERVICE_INTERFACE "io.github.cboxdoerfer.FSearch.Search"
++
++// How many of the best name matches get their path looked at for the final order
++#define MAX_CANDIDATES 20000
++#define MAX_LIMIT 1000
++#define MAX_WORDS 8
++
++static const char introspection_xml[] = "<node><interface name='" SERVICE_INTERFACE "'>"
++                                        "<method name='Query'>"
++                                        "<arg type='s' name='text' direction='in'/>"
++                                        "<arg type='u' name='limit' direction='in'/>"
++                                        "<arg type='s' name='type' direction='in'/>" // all, files, folders
++                                        "<arg type='u' name='total' direction='out'/>"
++                                        "<arg type='a(sbxx)' name='results' direction='out'/>" // path, is_folder, size, mtime
++                                        "</method></interface></node>";
++
++static GDBusNodeInfo *node_info = NULL;
++static GDBusConnection *connection = NULL;
++static guint registration_id = 0;
++static GCancellable *current_search = NULL;
++
++typedef struct {
++    FsearchDatabase *db;
++    FsearchQuery *query;
++    char **words;
++    guint n_words;
++    bool recent; // empty query: newest files first
++    guint limit;
++    guint total;
++    GVariant *results;
++    GCancellable *cancellable; // borrowed from the task
++} SearchRequest;
++
++typedef struct {
++    FsearchDatabaseEntry *entry;
++    char *path;
++    int rank;
++    guint name_len;
++    gint64 mtime;
++} Candidate;
++
++static void
++search_request_free(SearchRequest *req) {
++    g_clear_object(&req->db);
++    g_clear_pointer(&req->query, fsearch_query_unref);
++    g_clear_pointer(&req->words, g_strfreev);
++    g_clear_pointer(&req->results, g_variant_unref);
++    g_free(req);
++}
++
++static void
++candidate_clear(gpointer data) {
++    g_free(((Candidate *)data)->path);
++}
++
++// 0 = the name is the word, 5 = the word isn't in the name (e.g. it matched the path)
++static guint
++rank_word(const char *name, const char *word) {
++    const size_t word_len = strlen(word);
++    const char *match = strcasestr(name, word);
++    if (!match) {
++        return 5;
++    }
++    if (match == name) {
++        const char *rest = name + word_len;
++        if (*rest == '\0') {
++            return 0;
++        }
++        return *rest == '.' && !strchr(rest + 1, '.') ? 1 : 2;
++    }
++    for (; match; match = strcasestr(match + 1, word)) {
++        if (!g_ascii_isalnum(match[-1]) || (g_ascii_isupper(match[0]) && g_ascii_islower(match[-1]))) {
++            return 3;
++        }
++    }
++    return 4;
++}
++
++static guint
++rank_name(SearchRequest *req, const char *name) {
++    if (req->n_words == 0) {
++        return 0;
++    }
++    guint sum = 0;
++    for (guint i = 0; i < req->n_words; i++) {
++        sum += rank_word(name, req->words[i]);
++    }
++    return sum / req->n_words;
++}
++
++// 0 = personal files, 1 = the rest of the system, 3 = caches and generated files
++static int
++rank_path(const char *path) {
++    static const char *const generated[] = {
++        "/node_modules/", "/.git/",       "/.cache/",      "/Cache/",           "/CachedData/",    "/Cache_Data/",
++        "/Trash/",        "/$Recycle.Bin/", "/__pycache__/", "/.npm/",            "/.gradle/",       "/.cargo/",
++        "/.rustup/",      "/.pub-cache/", "/site-packages/", "/.venv/",         "/WinSxS/",        "/AppData/",
++        "/Prefetch/",     "/compatdata/", "/steamapps/common/Proton", "/SteamLinuxRuntime", "/steamrt", "/compatibilitytools.d/", "/go/pkg/", "/.wine/", "/servicing/",    "/var/lib/flatpak/",
++        "/var/lib/docker/", "/var/cache/", "/snapd/",
++    };
++    for (guint i = 0; i < G_N_ELEMENTS(generated); i++) {
++        if (strstr(path, generated[i])) {
++            return 3;
++        }
++    }
++    const char *home = g_get_home_dir();
++    const size_t home_len = strlen(home);
++    if (g_str_has_prefix(path, home) && path[home_len] == '/') {
++        // Hidden folders are app data, but people do look for their config files
++        const char *rel = path + home_len;
++        rel += g_str_has_prefix(rel, "/.config/") ? strlen("/.config") : 0;
++        const char *hidden = strstr(rel, "/.");
++        return hidden && strchr(hidden + 1, '/') ? 1 : 0;
++    }
++    // Personal files on a mounted Windows drive (AppData is handled above)
++    const char *users = strstr(path, "/Users/");
++    return users && (g_str_has_prefix(path, "/mnt/") || g_str_has_prefix(path, "/run/media/")) && !strstr(users, "/.") ? 0
++                                                                                                                       : 1;
++}
++
++static gint
++compare_candidates(gconstpointer a, gconstpointer b) {
++    const Candidate *ca = a;
++    const Candidate *cb = b;
++    if (ca->rank != cb->rank) {
++        return ca->rank < cb->rank ? -1 : 1;
++    }
++    if (ca->name_len != cb->name_len) {
++        return ca->name_len < cb->name_len ? -1 : 1;
++    }
++    if (ca->mtime != cb->mtime) {
++        return ca->mtime > cb->mtime ? -1 : 1;
++    }
++    return g_strcmp0(ca->path, cb->path);
++}
++
++static void
++add_candidate(GArray *candidates, FsearchDatabaseEntry *entry, guint name_rank, guint name_len) {
++    g_autoptr(GString) path = db_entry_get_path_full(entry);
++    Candidate candidate = {
++        .entry = entry,
++        .rank = (int)name_rank * 2 + rank_path(path->str) * 2,
++        .name_len = name_len,
++        .mtime = db_entry_get_mtime(entry),
++    };
++    candidate.path = g_string_free(g_steal_pointer(&path), FALSE);
++    g_array_append_val(candidates, candidate);
++}
++
++// Runs with the database locked, entries are only valid in here
++static void
++collect_results(FsearchDatabaseSearchView *view, guint total, gpointer user_data) {
++    SearchRequest *req = user_data;
++    req->total = total;
++
++    g_autoptr(GArray) candidates = g_array_new(FALSE, FALSE, sizeof(Candidate));
++    g_array_set_clear_func(candidates, candidate_clear);
++
++    g_autoptr(DynamicArray) folders = fsearch_database_search_view_get_folders(view);
++    g_autoptr(DynamicArray) files = fsearch_database_search_view_get_files(view);
++    const guint n_folders = folders ? darray_get_num_items(folders) : 0;
++    const guint n_files = files ? darray_get_num_items(files) : 0;
++
++    if (req->recent) {
++        // Already sorted by date, oldest first: keep the last personal files
++        for (guint i = 0; i < n_files && i < MAX_CANDIDATES && candidates->len < req->limit; i++) {
++            FsearchDatabaseEntry *entry = darray_get_item(files, n_files - 1 - i);
++            add_candidate(candidates, entry, 0, 0);
++            const Candidate *c = &g_array_index(candidates, Candidate, candidates->len - 1);
++            if (c->rank > 0 || strstr(c->path, "/.")) {
++                g_array_set_size(candidates, candidates->len - 1);
++            }
++        }
++    }
++    else {
++        // Rank by name first and only build the paths of the best ones, since that's the slow part
++        const guint n = n_folders + n_files;
++        g_autofree guint16 *keys = g_new(guint16, MAX(n, 1));
++        guint counts[6 * 256] = {0};
++        for (guint i = 0; i < n; i++) {
++            if (i % 4096 == 0 && g_cancellable_is_cancelled(req->cancellable)) {
++                return;
++            }
++            const char *name = db_entry_get_name_raw(
++                i < n_folders ? darray_get_item(folders, i) : darray_get_item(files, i - n_folders));
++            keys[i] = name ? rank_name(req, name) * 256 + MIN(strlen(name), 255) : G_N_ELEMENTS(counts) - 1;
++            counts[keys[i]]++;
++        }
++        guint cutoff = 0;
++        for (guint sum = 0; cutoff < G_N_ELEMENTS(counts); cutoff++) {
++            sum += counts[cutoff];
++            if (sum >= MAX_CANDIDATES) {
++                break;
++            }
++        }
++        for (guint i = 0; i < n && candidates->len < 2 * MAX_CANDIDATES; i++) {
++            if (keys[i] <= cutoff) {
++                add_candidate(candidates,
++                              i < n_folders ? darray_get_item(folders, i) : darray_get_item(files, i - n_folders),
++                              keys[i] / 256,
++                              keys[i] % 256);
++            }
++        }
++        g_array_sort(candidates, compare_candidates);
++    }
++
++    GVariantBuilder builder;
++    g_variant_builder_init(&builder, G_VARIANT_TYPE("a(sbxx)"));
++    for (guint i = 0; i < candidates->len && i < req->limit; i++) {
++        const Candidate *c = &g_array_index(candidates, Candidate, i);
++        // D-Bus strings must be valid UTF-8, file names don't have to be
++        g_autofree char *path = g_utf8_make_valid(c->path, -1);
++        g_variant_builder_add(&builder,
++                              "(sbxx)",
++                              path,
++                              (gboolean)db_entry_is_folder(c->entry),
++                              (gint64)db_entry_get_size(c->entry),
++                              c->mtime);
++    }
++    req->results = g_variant_ref_sink(g_variant_builder_end(&builder));
++}
++
++static void
++search_thread(GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable) {
++    SearchRequest *req = task_data;
++    req->cancellable = cancellable;
++    const FsearchResult res = fsearch_database_query_blocking(req->db,
++                                                              req->query,
++                                                              req->recent ? DATABASE_INDEX_PROPERTY_MODIFICATION_TIME
++                                                                          : DATABASE_INDEX_PROPERTY_NAME,
++                                                              GTK_SORT_ASCENDING,
++                                                              cancellable,
++                                                              collect_results,
++                                                              req);
++    if (g_task_return_error_if_cancelled(task)) {
++        return;
++    }
++    if (res != FSEARCH_RESULT_SUCCESS || !req->results) {
++        g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_BUSY, "The database is not ready yet");
++        return;
++    }
++    g_task_return_boolean(task, TRUE);
++}
++
++static void
++search_done(GObject *source, GAsyncResult *result, gpointer user_data) {
++    GDBusMethodInvocation *invocation = user_data;
++    SearchRequest *req = g_task_get_task_data(G_TASK(result));
++    GError *error = NULL;
++    if (!g_task_propagate_boolean(G_TASK(result), &error)) {
++        g_dbus_method_invocation_take_error(invocation, error);
++        return;
++    }
++    g_dbus_method_invocation_return_value(invocation, g_variant_new("(u@a(sbxx))", req->total, req->results));
++}
++
++static void
++on_method_call(GDBusConnection *bus,
++               const char *sender,
++               const char *object_path,
++               const char *interface_name,
++               const char *method_name,
++               GVariant *parameters,
++               GDBusMethodInvocation *invocation,
++               gpointer user_data) {
++    FsearchApplication *app = FSEARCH_APPLICATION_DEFAULT;
++    FsearchDatabase *db = app ? fsearch_application_get_db(app) : NULL;
++    if (!db) {
++        g_dbus_method_invocation_return_error(invocation, G_IO_ERROR, G_IO_ERROR_BUSY, "The database is not ready yet");
++        return;
++    }
++
++    const char *text = NULL;
++    const char *type = NULL;
++    guint limit = 0;
++    g_variant_get(parameters, "(&su&s)", &text, &limit, &type);
++
++    SearchRequest *req = g_new0(SearchRequest, 1);
++    req->db = db; // fsearch_application_get_db() returns a reference
++    req->limit = CLAMP(limit, 1, MAX_LIMIT);
++
++    g_autofree char *query_text = g_strstrip(g_strdup(text));
++    req->recent = query_text[0] == '\0';
++
++    FsearchQueryFlags flags = QUERY_FLAG_AUTO_SEARCH_IN_PATH;
++    if (g_strcmp0(type, "files") == 0) {
++        flags |= QUERY_FLAG_FILES_ONLY;
++    }
++    else if (g_strcmp0(type, "folders") == 0) {
++        flags |= QUERY_FLAG_FOLDERS_ONLY;
++    }
++
++    // Plain words decide the ranking, things like ext:pdf or *.txt only filter
++    g_auto(GStrv) parts = g_strsplit_set(query_text, " \"", -1);
++    g_autoptr(GPtrArray) words = g_ptr_array_new_with_free_func(g_free);
++    for (guint i = 0; parts[i] && words->len < MAX_WORDS; i++) {
++        const char *slash = strrchr(parts[i], '/');
++        const char *word = slash ? slash + 1 : parts[i];
++        if (word[0] != '\0' && !strpbrk(word, ":*?|()!<>")) {
++            g_ptr_array_add(words, g_strdup(word));
++        }
++    }
++    req->n_words = words->len;
++    g_ptr_array_add(words, NULL);
++    req->words = (char **)g_ptr_array_free(g_steal_pointer(&words), FALSE);
++
++    FsearchConfig *config = fsearch_application_get_config(app);
++    req->query = fsearch_query_new(query_text, NULL, config->filters, flags, "search-service");
++
++    // Only the newest query matters while someone is typing
++    if (current_search) {
++        g_cancellable_cancel(current_search);
++        g_clear_object(&current_search);
++    }
++    current_search = g_cancellable_new();
++
++    g_autoptr(GTask) task = g_task_new(NULL, current_search, search_done, invocation);
++    g_task_set_task_data(task, req, (GDestroyNotify)search_request_free);
++    g_task_run_in_thread(task, search_thread);
++}
++
++static const GDBusInterfaceVTable vtable = {.method_call = on_method_call};
++
++void
++fsearch_search_service_start(FsearchApplication *app) {
++    GDBusConnection *bus = g_application_get_dbus_connection(G_APPLICATION(app));
++    if (!bus || registration_id) {
++        return;
++    }
++    g_autoptr(GError) error = NULL;
++    node_info = g_dbus_node_info_new_for_xml(introspection_xml, &error);
++    if (node_info) {
++        registration_id = g_dbus_connection_register_object(bus,
++                                                            SERVICE_PATH,
++                                                            node_info->interfaces[0],
++                                                            &vtable,
++                                                            NULL,
++                                                            NULL,
++                                                            &error);
++    }
++    if (!registration_id) {
++        g_warning("Failed to start the search service: %s", error ? error->message : "unknown error");
++        return;
++    }
++    connection = g_object_ref(bus);
++}
++
++void
++fsearch_search_service_stop(void) {
++    if (current_search) {
++        g_cancellable_cancel(current_search);
++        g_clear_object(&current_search);
++    }
++    if (registration_id) {
++        g_dbus_connection_unregister_object(connection, registration_id);
++        registration_id = 0;
++    }
++    g_clear_object(&connection);
++    g_clear_pointer(&node_info, g_dbus_node_info_unref);
++}
+diff --git a/src/fsearch_search_service.h b/src/fsearch_search_service.h
+--- a/src/fsearch_search_service.h
++++ b/src/fsearch_search_service.h
+@@ -0,0 +1,17 @@
++#pragma once
++
++#include <gio/gio.h>
++
++#include "fsearch.h"
++
++G_BEGIN_DECLS
++
++// Exports io.github.cboxdoerfer.FSearch.Search on the session bus, so other
++// programs can query the database this instance keeps in memory.
++void
++fsearch_search_service_start(FsearchApplication *app);
++
++void
++fsearch_search_service_stop(void);
++
++G_END_DECLS
+diff --git a/src/meson.build b/src/meson.build
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -54,6 +54,7 @@
+     'fsearch_query_parser.c',
+     'fsearch_query_tree.c',
+     'fsearch_result_view.c',
++    'fsearch_search_service.c',
+     'fsearch_selection.c',
+     'fsearch_size_utils.c',
+     'fsearch_statusbar.c',
