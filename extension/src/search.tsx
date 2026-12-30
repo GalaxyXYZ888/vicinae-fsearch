@@ -181,7 +181,7 @@ export default function Command({ fallbackText }: LaunchProps) {
                 accessories={
                   preview
                     ? undefined
-                    : [...(entry.isFolder ? [] : [{ text: formatSize(entry.size) }]), { text: date.format(entry.modified * 1000) }]
+                    : [{ text: formatSize(entry.size) }, { text: date.format(entry.modified * 1000) }]
                 }
                 detail={preview ? <Preview entry={entry} /> : undefined}
                 actions={
