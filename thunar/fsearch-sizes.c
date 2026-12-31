@@ -9,9 +9,9 @@
    - Thunar sorts by the size stored in each file's GFileInfo. The folder's real size is
      written there, so sorting and the "Size in Bytes" column work without further help.
 
-   It also adds an empty column at the end of the detailed list when Thunar doesn't size the
-   columns itself. GTK gives all the space that is left to the last column, so without it the
-   sizes would end up at the far right of the window.
+   It also adds an empty column at the end of the detailed list. GTK gives the space that is
+   left to the last column, so without it the sizes would end up at the far right of the window,
+   and the last column would have no edge to drag.
 
    Nothing on disk is touched, and without FSearch the column stays empty as usual.
 */
@@ -410,7 +410,6 @@ static gboolean
 on_realize(GSignalInvocationHint *hint, guint n_params, const GValue *params, gpointer user_data) {
     GObject *view = g_value_get_object(&params[0]);
     if (g_strcmp0(G_OBJECT_TYPE_NAME(view), "ThunarDetailsView") != 0
-        || !g_object_class_find_property(G_OBJECT_GET_CLASS(view), "fixed-columns")
         || g_object_get_qdata(view, filler_quark)) {
         return TRUE;
     }
@@ -432,7 +431,6 @@ on_realize(GSignalInvocationHint *hint, guint n_params, const GValue *params, gp
         gtk_style_context_add_provider(gtk_widget_get_style_context(gtk_tree_view_column_get_button(filler)),
                                        GTK_STYLE_PROVIDER(css),
                                        GTK_STYLE_PROVIDER_PRIORITY_USER + 1);
-        g_object_bind_property(view, "fixed-columns", filler, "visible", G_BINDING_SYNC_CREATE);
         g_object_set_qdata(view, filler_quark, filler);
     }
     return TRUE;
