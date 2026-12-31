@@ -9,6 +9,10 @@
    - Thunar sorts by the size stored in each file's GFileInfo. The folder's real size is
      written there, so sorting and the "Size in Bytes" column work without further help.
 
+   It also adds an empty column at the end of the detailed list when Thunar doesn't size the
+   columns itself. GTK gives all the space that is left to the last column, so without it the
+   sizes would end up at the far right of the window.
+
    Nothing on disk is touched, and without FSearch the column stays empty as usual.
 */
 
@@ -45,7 +49,7 @@ static gboolean fsearch_running;
 static guint tries_left;
 static guint send_id;
 static gint col_file = -1, col_size = -1, col_bytes = -1;
-static GQuark get_value_quark, sort_pending_quark;
+static GQuark get_value_quark, sort_pending_quark, filler_quark;
 
 static void send_soon(guint ms);
 
@@ -402,6 +406,38 @@ hook_model(GType type, GtkTreeModelIface *iface) {
     }
 }
 
+static gboolean
+on_realize(GSignalInvocationHint *hint, guint n_params, const GValue *params, gpointer user_data) {
+    GObject *view = g_value_get_object(&params[0]);
+    if (g_strcmp0(G_OBJECT_TYPE_NAME(view), "ThunarDetailsView") != 0
+        || !g_object_class_find_property(G_OBJECT_GET_CLASS(view), "fixed-columns")
+        || g_object_get_qdata(view, filler_quark)) {
+        return TRUE;
+    }
+    GtkWidget *tree = gtk_bin_get_child(GTK_BIN(view));
+    if (GTK_IS_TREE_VIEW(tree)) {
+        GtkTreeViewColumn *filler = gtk_tree_view_column_new();
+        // Thunar uses GTK's fixed height mode here, which only takes columns of this kind
+        gtk_tree_view_column_set_sizing(filler, GTK_TREE_VIEW_COLUMN_FIXED);
+        gtk_tree_view_column_set_min_width(filler, 1);
+        gtk_tree_view_column_set_fixed_width(filler, 1);
+        gtk_tree_view_append_column(GTK_TREE_VIEW(tree), filler);
+        // Its header has to fit into a single pixel when the window is narrow
+        g_autoptr(GtkCssProvider) css = gtk_css_provider_new();
+        gtk_css_provider_load_from_data(css,
+                                        "button { padding-left: 0; padding-right: 0; border-left-width: 0;"
+                                        " border-right-width: 0; min-width: 0; margin: 0; }",
+                                        -1,
+                                        NULL);
+        gtk_style_context_add_provider(gtk_widget_get_style_context(gtk_tree_view_column_get_button(filler)),
+                                       GTK_STYLE_PROVIDER(css),
+                                       GTK_STYLE_PROVIDER_PRIORITY_USER + 1);
+        g_object_bind_property(view, "fixed-columns", filler, "visible", G_BINDING_SYNC_CREATE);
+        g_object_set_qdata(view, filler_quark, filler);
+    }
+    return TRUE;
+}
+
 static const gchar *const model_names[] = {"ThunarTreeViewModel", "ThunarListModel"};
 
 // GObject calls this when a class with interfaces is set up, before its first object exists
@@ -438,11 +474,14 @@ thunar_extension_initialize(ThunarxProviderPlugin *plugin) {
 
     get_value_quark = g_quark_from_static_string("fsearch-sizes-get-value");
     sort_pending_quark = g_quark_from_static_string("fsearch-sizes-sort-pending");
+    filler_quark = g_quark_from_static_string("fsearch-sizes-filler");
     cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     wanted = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
     asked = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
     models = g_ptr_array_new();
 
+    g_type_class_unref(g_type_class_ref(GTK_TYPE_WIDGET)); // creates the signal
+    g_signal_add_emission_hook(g_signal_lookup("realize", GTK_TYPE_WIDGET), 0, on_realize, NULL, NULL);
     g_type_add_interface_check(NULL, on_interface_ready);
     for (guint i = 0; i < G_N_ELEMENTS(model_names); i++) {
         const GType type = g_type_from_name(model_names[i]);

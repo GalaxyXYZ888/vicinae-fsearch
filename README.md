@@ -91,6 +91,8 @@ It asks for your sudo password because Thunar only loads plugins from `/usr/lib/
 
 Sizes update every few seconds while a Thunar window has the focus. A folder that FSearch doesn't index, a network folder or a link to a folder stays empty. If the column shows a number of items instead, open View > Configure Columns and set "Show number of containing items" to "Never".
 
+The plugin also lets you put Size last without the numbers ending up at the far right of the window. For that, turn off "Automatically expand columns as needed" in View > Configure Columns and drag the columns to the width you want.
+
 Thunar has no official way for a plugin to change a column, so this one changes how Thunar's list works while it runs. I wrote it for Thunar 4.20. With any other series it does nothing, and the column is empty again until the plugin is updated.
 
 ## Speed and memory
