@@ -11,6 +11,8 @@ FSearch can't share its results with other programs yet, so this repo has two pa
 - a patch for FSearch 0.3.3 that answers searches over D-Bus and can run without a window
 - the Vicinae extension that asks it
 
+There's also an optional plugin that shows [folder sizes in Thunar](#folder-sizes-in-thunar).
+
 I made this for my own CachyOS laptop with Hyprland, and that's the only computer I've used it on. It isn't an official part of FSearch or Vicinae.
 
 ## Install
@@ -76,6 +78,21 @@ Your own files come before system files, caches and game files. With an empty se
 
 The FSearch app icon still opens the normal window. Closing the window leaves the search running. Ctrl+Q quits it.
 
+## Folder sizes in Thunar
+
+Thunar leaves the Size column empty for folders. FSearch already knows how big they are, so this plugin fills the column in, and sorting by size works for folders too:
+
+```sh
+./install.sh thunar
+thunar -q
+```
+
+It asks for your sudo password because Thunar only loads plugins from `/usr/lib/thunarx-3`. `thunar -q` closes all Thunar windows. The plugin is there the next time you open it.
+
+Sizes update every few seconds while a Thunar window has the focus. A folder that FSearch doesn't index, a network folder or a link to a folder stays empty. If the column shows a number of items instead, open View > Configure Columns and set "Show number of containing items" to "Never".
+
+Thunar has no official way for a plugin to change a column, so this one changes how Thunar's list works while it runs. I wrote it for Thunar 4.20. With any other series it does nothing, and the column is empty again until the plugin is updated.
+
 ## Speed and memory
 
 With 2.85 million files and folders on my laptop, most searches take about 0.05 s and a single letter takes about 0.3 s. FSearch uses around 480 MB of memory without a window.
@@ -115,7 +132,7 @@ This keeps your FSearch settings and index. Take `start.sh` out of your autostar
 
 ## Using the search service from other programs
 
-The patch adds one D-Bus method, so you can use it in scripts too:
+The patch adds two D-Bus methods, so you can use them in scripts too. `Query` searches:
 
 ```sh
 busctl --user --json=short -- call io.github.cboxdoerfer.FSearch \
@@ -125,7 +142,9 @@ busctl --user --json=short -- call io.github.cboxdoerfer.FSearch \
 
 You pass the search text, the number of results you want (up to 1000) and `all`, `files` or `folders`. You get back the total number of matches and a list with the path, whether it's a folder, the size in bytes and the time it was last changed. A new search cancels the one before it, so two programs searching at the same moment can interrupt each other.
 
-The patch also saves the index while FSearch runs in the background, and scans folders one at a time at startup so that an offline drive keeps its results.
+`FolderSizes` takes a list of folder paths as byte strings (`aay`) and returns their sizes in bytes, in the same order. A folder that isn't in the index gets -1. It doesn't interrupt searches.
+
+The patch also fixes a bug in FSearch's folder sizes: changing a folder's permissions replaced its size with that of the empty folder. It saves the index while FSearch runs in the background and scans folders one at a time at startup so that an offline drive keeps its results.
 
 It turns off fanotify, FSearch's other way of watching folders, because I've only tested this with inotify. The help pages aren't built.
 
@@ -135,4 +154,4 @@ People have asked for this kind of access in [#78](https://github.com/cboxdoerfe
 
 ## Licence
 
-The patch is GPL-2.0-or-later, the same as FSearch ([LICENSE-GPL-2.0](LICENSE-GPL-2.0)). The extension and the scripts are MIT ([LICENSE-MIT](LICENSE-MIT)). The icon comes from FSearch.
+The patch and the Thunar plugin are GPL-2.0-or-later, the same as FSearch ([LICENSE-GPL-2.0](LICENSE-GPL-2.0)). The extension and the scripts are MIT ([LICENSE-MIT](LICENSE-MIT)). The icon comes from FSearch.

@@ -3,7 +3,8 @@
 #   ./install.sh             everything
 #   ./install.sh fsearch     only FSearch
 #   ./install.sh extension   only the extension
-#   ./install.sh uninstall   remove both (keeps your FSearch settings and index)
+#   ./install.sh thunar      folder sizes in Thunar's Size column (asks for your sudo password)
+#   ./install.sh uninstall   remove everything (keeps your FSearch settings and index)
 set -euo pipefail
 
 here=$(dirname "$(readlink -f "$0")")
@@ -16,6 +17,7 @@ target="$HOME/.local/lib/vicinae-fsearch"   # the extension looks for start.sh h
 desktop_file="$data/applications/$app_id.desktop"
 icon_file="$data/icons/hicolor/scalable/apps/$app_id.svg"
 extension="$data/vicinae/extensions/fsearch"
+thunar_plugin="$(pkg-config --variable=extensionsdir thunarx-3 2>/dev/null || echo /usr/lib/thunarx-3)/fsearch-sizes.so"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -69,10 +71,26 @@ install_extension() {
     echo "Extension installed in $extension"
 }
 
+install_thunar() {
+    need cc pkg-config
+    if ! pkg-config --atleast-version=4.20 thunarx-3 || pkg-config --atleast-version=4.21 thunarx-3; then
+        echo "The plugin is written for Thunar 4.20, you have $(pkg-config --modversion thunarx-3 || echo none)." >&2
+        exit 1
+    fi
+    echo "Building the Thunar plugin..."
+    # shellcheck disable=SC2046
+    quietly cc -shared -fPIC -O2 -Wall -o "$work/fsearch-sizes.so" "$here/thunar/fsearch-sizes.c" \
+        $(pkg-config --cflags --libs thunarx-3 gtk+-3.0)
+    # Thunar only loads plugins from its own folder
+    sudo install -m755 "$work/fsearch-sizes.so" "$thunar_plugin"
+    echo "Plugin installed. Close Thunar with 'thunar -q' and open it again."
+}
+
 uninstall() {
     pkill -f "^$target/fsearch( |$)" || true
     rm -rf "$target" "$extension"
     rm -f "$desktop_file" "$icon_file"
+    if [[ -e $thunar_plugin ]]; then sudo rm "$thunar_plugin"; fi
     echo "Removed. Take start.sh out of your autostart too."
 }
 
@@ -80,6 +98,7 @@ case "${1:-all}" in
     all) install_fsearch; install_extension ;;
     fsearch) install_fsearch ;;
     extension) install_extension ;;
+    thunar) install_thunar ;;
     uninstall) uninstall ;;
-    *) sed -n '2,6p' "$0" | cut -c3-; exit 1 ;;
+    *) sed -n '2,7p' "$0" | cut -c3-; exit 1 ;;
 esac

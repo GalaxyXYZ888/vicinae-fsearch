@@ -65,10 +65,11 @@
      if (self->file_manager_watch_id) {
          g_bus_unwatch_name(self->file_manager_watch_id);
          self->file_manager_watch_id = 0;
-@@ -412,6 +422,33 @@
+@@ -411,6 +421,33 @@
+     self->db_state = FSEARCH_DATABASE_STATE_IDLE;
  }
  
- static void
++static void
 +on_database_scan_finished(FsearchDatabase *db, FsearchDatabaseInfo *info, gpointer user_data) {
 +    FsearchApplication *self = (FsearchApplication *)user_data;
 +    on_database_update_finished(db, info, user_data);
@@ -95,10 +96,9 @@
 +    return G_SOURCE_REMOVE;
 +}
 +
-+static void
+ static void
  on_database_load_finished(FsearchDatabase *db, FsearchDatabaseInfo *info, gpointer user_data) {
      FsearchApplication *self = (FsearchApplication *)user_data;
-     g_assert(FSEARCH_IS_APPLICATION(self));
 @@ -461,11 +498,14 @@
      g_signal_connect_object(self->db, "load-started", G_CALLBACK(on_database_load_started), self, G_CONNECT_AFTER);
      g_signal_connect_object(self->db, "load-finished", G_CALLBACK(on_database_load_finished), self, G_CONNECT_AFTER);
@@ -222,6 +222,20 @@
  FsearchDatabase *
  fsearch_database_new(GFile *file,
                       FsearchDatabaseIncludeManager *include_manager,
+--- a/src/fsearch_database_index.c
++++ b/src/fsearch_database_index.c
+@@ -653,6 +653,11 @@
+     const off_t old_size = db_entry_get_size(entry);
+     const time_t old_mtime = db_entry_get_mtime(entry);
+ 
++    if (is_dir) {
++        // The size of a folder is the sum of its content, which didn't change here
++        size = old_size;
++    }
++
+     if (old_size == size && old_mtime == mtime) {
+         return;
+     }
 --- a/src/fsearch_database_index_store.c
 +++ b/src/fsearch_database_index_store.c
 @@ -1251,6 +1251,13 @@
@@ -300,7 +314,7 @@
  
 --- a/src/fsearch_search_service.c
 +++ b/src/fsearch_search_service.c
-@@ -0,0 +1,408 @@
+@@ -0,0 +1,520 @@
 +/*
 +   Search service for FSearch: answers queries over D-Bus from the in-memory
 +   database. Local addition, not part of upstream FSearch. License: GPL-2.0-or-later,
@@ -339,6 +353,10 @@
 +                                        "<arg type='s' name='type' direction='in'/>" // all, files, folders
 +                                        "<arg type='u' name='total' direction='out'/>"
 +                                        "<arg type='a(sbxx)' name='results' direction='out'/>" // path, is_folder, size, mtime
++                                        "</method>"
++                                        "<method name='FolderSizes'>"
++                                        "<arg type='aay' name='paths' direction='in'/>"
++                                        "<arg type='ax' name='sizes' direction='out'/>" // -1: not in the index
 +                                        "</method></interface></node>";
 +
 +static GDBusNodeInfo *node_info = NULL;
@@ -605,6 +623,109 @@
 +    g_dbus_method_invocation_return_value(invocation, g_variant_new("(u@a(sbxx))", req->total, req->results));
 +}
 +
++typedef struct {
++    FsearchDatabase *db;
++    FsearchQuery *query;
++    char **paths;
++    guint n_paths;
++    gint64 *sizes;
++} SizesRequest;
++
++static void
++sizes_request_free(SizesRequest *req) {
++    g_clear_object(&req->db);
++    g_clear_pointer(&req->query, fsearch_query_unref);
++    g_clear_pointer(&req->paths, g_strfreev);
++    g_clear_pointer(&req->sizes, g_free);
++    g_free(req);
++}
++
++static const char *
++last_part(const char *path) {
++    const char *slash = strrchr(path, '/');
++    return slash ? slash + 1 : path;
++}
++
++// Runs with the database locked. One pass over all folders, no matter how many are asked for:
++// only the ones with a matching name get their path built.
++static void
++collect_sizes(FsearchDatabaseSearchView *view, guint total, gpointer user_data) {
++    SizesRequest *req = user_data;
++    g_autoptr(GHashTable) names = g_hash_table_new(g_str_hash, g_str_equal);
++    g_autoptr(GHashTable) wanted = g_hash_table_new(g_str_hash, g_str_equal);
++    for (guint i = 0; i < req->n_paths; i++) {
++        g_hash_table_add(names, (gpointer)last_part(req->paths[i]));
++        g_hash_table_insert(wanted, req->paths[i], &req->sizes[i]);
++    }
++
++    g_autoptr(DynamicArray) folders = fsearch_database_search_view_get_folders(view);
++    const guint n_folders = folders ? darray_get_num_items(folders) : 0;
++    g_autoptr(GString) path = g_string_new(NULL);
++    for (guint i = 0; i < n_folders; i++) {
++        FsearchDatabaseEntry *entry = darray_get_item(folders, i);
++        const char *name = db_entry_get_name_raw(entry);
++        // The name of an indexed top folder is its whole path
++        if (!name || !g_hash_table_contains(names, last_part(name))) {
++            continue;
++        }
++        g_string_truncate(path, 0);
++        db_entry_append_full_path(entry, path);
++        gint64 *size = g_hash_table_lookup(wanted, path->str);
++        if (size) {
++            *size = (gint64)db_entry_get_size(entry);
++        }
++    }
++}
++
++static void
++sizes_thread(GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable) {
++    SizesRequest *req = task_data;
++    if (fsearch_database_query_blocking(req->db,
++                                        req->query,
++                                        DATABASE_INDEX_PROPERTY_NAME,
++                                        GTK_SORT_ASCENDING,
++                                        NULL,
++                                        collect_sizes,
++                                        req)
++        != FSEARCH_RESULT_SUCCESS) {
++        g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_BUSY, "The database is not ready yet");
++        return;
++    }
++    g_task_return_boolean(task, TRUE);
++}
++
++static void
++sizes_done(GObject *source, GAsyncResult *result, gpointer user_data) {
++    GDBusMethodInvocation *invocation = user_data;
++    SizesRequest *req = g_task_get_task_data(G_TASK(result));
++    GError *error = NULL;
++    if (!g_task_propagate_boolean(G_TASK(result), &error)) {
++        g_dbus_method_invocation_take_error(invocation, error);
++        return;
++    }
++    GVariant *sizes = g_variant_new_fixed_array(G_VARIANT_TYPE_INT64, req->sizes, req->n_paths, sizeof(gint64));
++    g_dbus_method_invocation_return_value(invocation, g_variant_new("(@ax)", sizes));
++}
++
++// Separate from Query on purpose: file managers call this, and it must not cancel a search
++static void
++folder_sizes(FsearchApplication *app, FsearchDatabase *db, GVariant *parameters, GDBusMethodInvocation *invocation) {
++    SizesRequest *req = g_new0(SizesRequest, 1);
++    req->db = db;
++    g_variant_get(parameters, "(^aay)", &req->paths);
++    req->n_paths = g_strv_length(req->paths);
++    req->sizes = g_new(gint64, MAX(req->n_paths, 1));
++    for (guint i = 0; i < req->n_paths; i++) {
++        req->sizes[i] = -1;
++    }
++    FsearchConfig *config = fsearch_application_get_config(app);
++    req->query = fsearch_query_new("", NULL, config->filters, QUERY_FLAG_FOLDERS_ONLY, "search-service");
++
++    g_autoptr(GTask) task = g_task_new(NULL, NULL, sizes_done, invocation);
++    g_task_set_task_data(task, req, (GDestroyNotify)sizes_request_free);
++    g_task_run_in_thread(task, sizes_thread);
++}
++
 +static void
 +on_method_call(GDBusConnection *bus,
 +               const char *sender,
@@ -618,6 +739,11 @@
 +    FsearchDatabase *db = app ? fsearch_application_get_db(app) : NULL;
 +    if (!db) {
 +        g_dbus_method_invocation_return_error(invocation, G_IO_ERROR, G_IO_ERROR_BUSY, "The database is not ready yet");
++        return;
++    }
++
++    if (g_strcmp0(method_name, "FolderSizes") == 0) {
++        folder_sizes(app, db, parameters, invocation);
 +        return;
 +    }
 +
